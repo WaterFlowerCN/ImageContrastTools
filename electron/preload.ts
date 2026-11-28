@@ -1,7 +1,7 @@
 import { ipcRenderer, contextBridge } from "electron";
 import fs from "fs";
 import sharp from "sharp";
-import crypto from "crypto";
+import { computeImageHashes } from "./imageHash";
 // --------- Expose some API to the Renderer process ---------
 contextBridge.exposeInMainWorld("ipcRenderer", {
   // 订阅
@@ -30,22 +30,18 @@ contextBridge.exposeInMainWorld("ipcRenderer", {
   },
   scaleHash(filePath: string) {
     return new Promise((resolve, reject) => {
-      const buffer = fs.readFileSync(filePath);
-      sharp(buffer) // 使用Buffer而不是文件路径
-        .resize(32, 32)
-        .grayscale()
-        .raw()
-        .toBuffer()
-        .then((imageBuffer) => {
-          const hash = crypto.createHash("md5");
-          hash.update(imageBuffer);
-          const hex = hash.digest("hex");
-          resolve(hex);
-        })
-        .catch((err) => {
-          console.log(err.message);
-          reject("badImg");
-        });
+      try {
+        const buffer = fs.readFileSync(filePath);
+        computeImageHashes(buffer)
+          .then(resolve)
+          .catch((err) => {
+            console.log(err.message);
+            reject("badImg");
+          });
+      } catch (err: any) {
+        console.log(err.message);
+        reject("badImg");
+      }
     });
   },
   getImageDimensions(filePath: string) {

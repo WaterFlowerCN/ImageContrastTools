@@ -5,6 +5,7 @@ import path from "path";
 import dayjs from "dayjs";
 import { formatFileSize } from "./utils.ts";
 import { Ref } from "vue";
+import { ImageItem } from "../types/interface";
 // import { Worker, isMainThread, parentPort } from 'worker_threads';
 
 // import imageHash from 'image-hash'
@@ -95,25 +96,238 @@ export async function classifyByOrientation(
   return { groups };
 }
 
+export type ContrastMode = "exact" | "similar" | "both";
+
+export interface ContrastOptions {
+  /** exact：仅 MD5；similar：仅视觉相似；both：两种算法同时使用 */
+  mode?: ContrastMode;
+  /** 相似模式的汉明距离阈值（0-64），越大越宽松 */
+  threshold?: number;
+}
+
+interface HashedFile {
+  filePath: string;
+  md5: string;
+  dhash: bigint | null;
+}
+
+function toImageItem(
+  filePath: string,
+  similarity?: number,
+  groupKind?: "exact" | "similar"
+): ImageItem | null {
+  try {
+    const stats = fs.statSync(filePath);
+    return {
+      name: path.basename(filePath),
+      size: formatFileSize(stats.size),
+      originSize: stats.size,
+      src: filePath,
+      createTime: dayjs(stats.mtime).format("YYYY-MM-DD hh:mm:ss"),
+      checked: false,
+      ...(similarity === undefined ? {} : { similarity }),
+      ...(groupKind === undefined ? {} : { groupKind }),
+    };
+  } catch {
+    // 扫描期间文件被删除或不可访问，跳过
+    return null;
+  }
+}
+
+function buildExactGroups(files: HashedFile[]): ImageItem[][] {
+  const hash2file = new Map<string, string[]>();
+  for (const file of files) {
+    const list = hash2file.get(file.md5);
+    if (list) list.push(file.filePath);
+    else hash2file.set(file.md5, [file.filePath]);
+  }
+
+  const groups: ImageItem[][] = [];
+  for (const fileList of hash2file.values()) {
+    if (fileList.length < 2) continue;
+    const items = fileList
+      .map((filePath) => toImageItem(filePath, undefined, "exact"))
+      .filter((item): item is ImageItem => item !== null);
+    if (items.length > 1) groups.push(items);
+  }
+  return groups;
+}
+
+function hammingDistance(a: bigint, b: bigint): number {
+  let diff = a ^ b;
+  let count = 0;
+  while (diff) {
+    diff &= diff - 1n;
+    count++;
+  }
+  return count;
+}
+
+interface BKNode {
+  hash: bigint;
+  index: number;
+  items: string[];
+  children: Map<number, BKNode>;
+}
+
+function insertBK(root: BKNode, node: BKNode) {
+  let current = root;
+  while (true) {
+    const distance = hammingDistance(node.hash, current.hash);
+    const child = current.children.get(distance);
+    if (!child) {
+      current.children.set(distance, node);
+      return;
+    }
+    current = child;
+  }
+}
+
+function searchBK(node: BKNode, hash: bigint, radius: number, matches: BKNode[]) {
+  const distance = hammingDistance(hash, node.hash);
+  if (distance <= radius) matches.push(node);
+
+  const min = distance - radius;
+  const max = distance + radius;
+  for (const [edge, child] of node.children) {
+    if (edge >= min && edge <= max) searchBK(child, hash, radius, matches);
+  }
+}
+
+/**
+ * 用 BK-Tree + 并查集按 dHash 汉明距离聚类。
+ * BK-Tree 只访问距离范围内的分支，几万张图也不会退化成 O(n²)。
+ */
+function buildSimilarGroups(files: HashedFile[], threshold: number): ImageItem[][] {
+  const parent: number[] = [];
+  const find = (x: number): number => {
+    while (parent[x] !== x) {
+      parent[x] = parent[parent[x]];
+      x = parent[x];
+    }
+    return x;
+  };
+  const union = (a: number, b: number) => {
+    a = find(a);
+    b = find(b);
+    if (a !== b) parent[b] = a;
+  };
+
+  const nodes: BKNode[] = [];
+  const hashToNode = new Map<bigint, BKNode>();
+  const md5ByPath = new Map<string, string>();
+  for (const file of files) md5ByPath.set(file.filePath, file.md5);
+  let root: BKNode | null = null;
+
+  for (const file of files) {
+    if (file.dhash === null) continue;
+
+    const sameHash = hashToNode.get(file.dhash);
+    if (sameHash) {
+      sameHash.items.push(file.filePath);
+      continue;
+    }
+
+    const node: BKNode = {
+      hash: file.dhash,
+      index: nodes.length,
+      items: [file.filePath],
+      children: new Map(),
+    };
+    parent.push(node.index);
+
+    if (root) {
+      const matches: BKNode[] = [];
+      searchBK(root, node.hash, threshold, matches);
+      for (const match of matches) union(node.index, match.index);
+      insertBK(root, node);
+    } else {
+      root = node;
+    }
+
+    nodes.push(node);
+    hashToNode.set(file.dhash, node);
+  }
+
+  // 按首次出现顺序收集连通分量
+  const components = new Map<number, BKNode[]>();
+  for (const node of nodes) {
+    const rootIndex = find(node.index);
+    const list = components.get(rootIndex);
+    if (list) list.push(node);
+    else components.set(rootIndex, [node]);
+  }
+
+  const groups: ImageItem[][] = [];
+  for (const component of components.values()) {
+    const fileCount = component.reduce((sum, node) => sum + node.items.length, 0);
+    if (fileCount < 2) continue;
+
+    const paths: string[] = [];
+    for (const node of component) paths.push(...node.items);
+
+    // 组内 MD5 全部相同才算“完全相同”，否则标记为“相似”
+    const firstMd5 = md5ByPath.get(paths[0]);
+    const groupKind: "exact" | "similar" = paths.every(
+      (filePath) => md5ByPath.get(filePath) === firstMd5
+    )
+      ? "exact"
+      : "similar";
+
+    const representativeHash = component[0].hash;
+    const items: ImageItem[] = [];
+    for (const node of component) {
+      const similarity = Math.round(
+        (1 - hammingDistance(node.hash, representativeHash) / 64) * 100
+      );
+      for (const filePath of node.items) {
+        const item = toImageItem(
+          filePath,
+          groupKind === "similar" ? similarity : undefined,
+          groupKind
+        );
+        if (item) items.push(item);
+      }
+    }
+    if (items.length > 1) groups.push(items);
+  }
+
+  // 纯色等无法计算 dHash 的图片，退回 MD5 精确分组，
+  // 避免相似模式漏掉完全相同的图片
+  const unhashed = files.filter((file) => file.dhash === null);
+  groups.push(...buildExactGroups(unhashed));
+
+  return groups;
+}
+
 export async function imageContrastV2(
   imgList: string[],
   cb: Function,
-  abortController: Ref<AbortController>
+  abortController: Ref<AbortController>,
+  options: ContrastOptions = {}
 ) {
-  const hash2file: any = {};
+  const mode: ContrastMode = options.mode ?? "exact";
+  const threshold = Math.max(0, Math.min(64, Math.round(options.threshold ?? 6)));
   const CONCURRENCY = 6; // 并发数
+  const hashedFiles: HashedFile[] = [];
   let completedCount = 0;
 
   // 并发池：每次执行最多 CONCURRENCY 个任务
   async function processImage(filePath: string): Promise<void> {
     if (abortController.value.signal.aborted) return;
-    const hash = await ipcRenderer.invoke("scaleHash", filePath);
-    if (abortController.value.signal.aborted) return;
-    if (hash2file[hash]) {
-      hash2file[hash].push(filePath);
-    } else {
-      hash2file[hash] = [filePath];
+    let result: { md5: string; dhash: string | null };
+    try {
+      result = await ipcRenderer.invoke("scaleHash", filePath);
+    } catch {
+      result = { md5: "badImg_" + filePath, dhash: null };
     }
+    if (abortController.value.signal.aborted) return;
+
+    hashedFiles.push({
+      filePath,
+      md5: result.md5,
+      dhash: result.dhash ? BigInt("0x" + result.dhash) : null,
+    });
     completedCount++;
     cb(completedCount);
   }
@@ -131,25 +345,26 @@ export async function imageContrastV2(
   }
   // 等待剩余任务完成
   await Promise.all(executing);
-  console.log(hash2file);
-  const contrastImgList = [];
-  for (let hash in hash2file) {
-    const fileList = hash2file[hash];
-    if (fileList.length > 1) {
-      const newFileList = fileList.map((filePath: string) => {
-        const stats = fs.statSync(filePath);
-        return {
-          name: path.basename(filePath),
-          size: formatFileSize(stats.size),
-          originSize: stats.size,
-          src: filePath,
-          createTime: dayjs(stats.mtime).format("YYYY-MM-DD hh:mm:ss"),
-        };
-      });
-      contrastImgList.push(newFileList);
-    }
+
+  if (mode === "exact") {
+    return buildExactGroups(hashedFiles);
   }
-  return contrastImgList;
+
+  const similarGroups = buildSimilarGroups(hashedFiles, threshold);
+
+  // 仅看相似：过滤掉组内 MD5 完全相同的分组
+  if (mode === "similar") {
+    return similarGroups.filter((group) => group[0]?.groupKind === "similar");
+  }
+
+  // 同时查重：完全相同优先，再按组内文件数排序
+  similarGroups.sort((a, b) => {
+    const kindA = a[0]?.groupKind === "exact" ? 0 : 1;
+    const kindB = b[0]?.groupKind === "exact" ? 0 : 1;
+    if (kindA !== kindB) return kindA - kindB;
+    return b.length - a.length;
+  });
+  return similarGroups;
 }
 // export default async function imageContrast(imgList, cb) {
 //   const result = [];

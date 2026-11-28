@@ -1,15 +1,16 @@
 # 图片查重工具
 
 [![Electron](https://img.shields.io/badge/Electron-39.8.10-blue)](https://www.electronjs.org)
-[![Vue3](https://img.shields.io/badge/Vue-3.4-green)](https://vuejs.org)
+[![Vue3](https://img.shields.io/badge/Vue-3.5.13-green)](https://vuejs.org)
 
 基于 Electron 的跨平台图片查重与分类工具，支持文件夹扫描、重复文件识别、按方向分类与可视化处理。
 
-当前版本：**1.0.4**
+当前版本：**1.0.5**
 
 ## ✨ 功能特性
 - 文件夹递归扫描（支持 JPG/JPEG/PNG/WebP/AVIF）
 - 基于内容哈希（MD5 + Sharp 缩放）的精确重复图片识别
+- 基于 dHash 感知哈希的相似图片识别，可调相似阈值（识别压缩、缩放、轻微调色）
 - 并发哈希计算加速，大幅提升查重速度
 - 按方向分类：自动区分横图、竖图、方图
 - 结果分页浏览（每页 100 张），大目录不再卡顿

@@ -28,6 +28,27 @@
             <p class="ant-upload-text">点击或拖拽上传文件</p>
             <p class="ant-upload-hint">支持 jpg / png / webp / avif 格式的查重</p>
           </a-upload-dragger>
+          <div class="dedup-options">
+            <div class="mode-row">
+              <a-radio-group v-model:value="dedupMode" button-style="solid" size="small">
+                <a-radio-button value="exact">精确查重</a-radio-button>
+                <a-radio-button value="similar">相似查重</a-radio-button>
+                <a-radio-button value="both">同时查重</a-radio-button>
+              </a-radio-group>
+              <span class="mode-tip">{{ modeTip }}</span>
+            </div>
+            <div v-if="dedupMode !== 'exact'" class="threshold-row">
+              <span class="threshold-label">dHash 差异阈值</span>
+              <a-slider v-model:value="similarThreshold" :min="0" :max="16" class="threshold-slider" />
+              <span
+                class="threshold-value"
+                title="64 位 dHash 中允许不同的位数。0 最严格；6 适合多数场景；8-10 可识别压缩较狠的图片，但误报会增多"
+              >
+                差异 {{ similarThreshold }} / 64 位
+              </span>
+              <span class="threshold-hint">越小越严格</span>
+            </div>
+          </div>
           <a-space>
             已选择：{{ fileList.length }}个文件
             <!-- <a-button type="link" @click="seeFileList">查看文件列表</a-button> -->
@@ -37,7 +58,7 @@
       </div>
       <div class="step2" v-if="step === 2">
         <PictureOutlined class="icon" />
-        <div class="title">正在匹配重复图片...</div>
+        <div class="title">{{ scanTitle }}</div>
         <div class="scan-info">
           <div>文件总数：{{ totalCompNum }}</div>
           <div>已扫描数：{{ currentCompNum }}</div>
@@ -52,6 +73,9 @@
       </div>
       <div class="step3" v-if="step === 3">
         <template v-if="contrastImglist.length">
+          <div v-if="dedupMode !== 'exact'" class="similar-warning">
+            相似查重会把视觉相近的图片归为一组，删除前请确认它们不是不同的图片。
+          </div>
           <div class="action">
             <div>
               <a-space>
@@ -90,6 +114,13 @@
                   <div class="text">
                     <div class="name">
                       <span class="t1">{{ item[0].name }}</span>
+                      <span
+                        v-if="dedupMode === 'both' && item[0].groupKind"
+                        class="kind-tag"
+                        :class="item[0].groupKind"
+                      >
+                        {{ item[0].groupKind === 'exact' ? '完全相同' : '相似' }}
+                      </span>
                       <!-- <span class="t2">
                         <a-checkbox />
                       </span> -->
@@ -118,6 +149,7 @@
                     </div>
                     <div>大小：{{ item.size }}</div>
                     <div>创建时间：{{ item.createTime }}</div>
+                    <div v-if="item.similarity !== undefined">相似度：约 {{ item.similarity }}%</div>
                     <div>路径：{{ item.src }}</div>
                   </div>
                 </div>
@@ -126,7 +158,7 @@
         </template>
         <div v-else class="no-data">
           <img src="../assets/images/nodata.svg" alt="">
-          <h3>未找到重复的图片</h3>
+          <h3>{{ emptyText }}</h3>
           <a-space>
             <a-button type="primary" @click="step = 1">返回首页</a-button>
           </a-space>
@@ -290,7 +322,7 @@
           <h2>图片查重分类工具</h2>
         </div>
         <p class="about-version">版本 {{ appVersion }}</p>
-        <p class="about-desc" style="line-height:1.8">基于 Electron 的跨平台图片处理工具<br><br>支持图片查重（基于内容哈希的重复文件识别与清理）<br>支持图片方向分类（横图/竖图/方图自动归类）</p>
+        <p class="about-desc" style="line-height:1.8">基于 Electron 的跨平台图片处理工具<br><br>支持图片查重（MD5 精确查重 + dHash 感知哈希相似查重）<br>支持图片方向分类（横图/竖图/方图自动归类）</p>
         <div class="about-info">
           <div><label>支持格式</label><span>JPG / PNG / WebP / AVIF</span></div>
           <div><label>运行环境</label><span>Electron + Vue3</span></div>
@@ -317,6 +349,25 @@ import { message, Modal } from "ant-design-vue";
 import { ImageItem } from "../types/interface";
 const loading = ref(false);
 const fileList = ref<string[]>([]);
+// 查重模式：exact = 仅 MD5，similar = 仅感知哈希，both = 两种算法同时使用
+const dedupMode = ref<'exact' | 'similar' | 'both'>('both')
+// 相似模式的汉明距离阈值，越大越宽松；64 位 dHash 中默认允许 6 位差异
+const similarThreshold = ref(6)
+const modeTip = computed(() => {
+  if (dedupMode.value === 'exact') return '仅比较 MD5，文件内容完全一致才视为重复'
+  if (dedupMode.value === 'similar') return '只显示视觉相似、内容不完全相同的图片'
+  return 'MD5 与感知哈希同时生效，完全相同和相似的图片都会列出'
+})
+const scanTitle = computed(() =>
+  dedupMode.value === 'exact'
+    ? '正在匹配重复图片...'
+    : dedupMode.value === 'similar'
+      ? '正在匹配相似图片...'
+      : '正在匹配重复与相似图片...'
+)
+const emptyText = computed(() =>
+  dedupMode.value === 'exact' ? '未找到重复的图片' : '未找到相似或重复的图片'
+)
 const step = ref<number>(1);
 const currentCompNum = ref(0);
 const debugNum = ref(0)
@@ -426,7 +477,10 @@ const startContrast = () => {
   imageContrastV2(fileList.value, (num: number) => {
     console.log(num)
     currentCompNum.value = num;
-  }, abortController).then((res: ImageItem[][]) => {
+  }, abortController, {
+    mode: dedupMode.value,
+    threshold: similarThreshold.value,
+  }).then((res: ImageItem[][]) => {
     console.log(res)
     contrastImglist.value = res
     currentSelectImgIndex.value = 0
@@ -699,6 +753,57 @@ watch(step, (val) => {
   flex-direction: column;
 }
 
+.dedup-options {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+
+  .mode-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  .mode-tip {
+    font-size: 12px;
+    color: #999;
+  }
+
+  .threshold-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 0 4px;
+
+    .threshold-label {
+      font-size: 13px;
+      color: #666;
+      flex-shrink: 0;
+    }
+
+    .threshold-slider {
+      flex: 1;
+      min-width: 120px;
+      margin: 0 6px;
+    }
+
+    .threshold-value {
+      font-size: 12px;
+      color: #999;
+      flex-shrink: 0;
+      white-space: nowrap;
+    }
+
+    .threshold-hint {
+      font-size: 11px;
+      color: #bbb;
+      flex-shrink: 0;
+      white-space: nowrap;
+    }
+  }
+}
+
 .step2 {
   flex: 1;
   display: flex;
@@ -749,6 +854,39 @@ watch(step, (val) => {
   flex-direction: column;
   flex: 1;
   min-height: 0;
+
+  .similar-warning {
+    flex-shrink: 0;
+    margin-bottom: 8px;
+    padding: 8px 12px;
+    font-size: 12px;
+    color: #d46b08;
+    background: #fff7e6;
+    border: 1px solid #ffd591;
+    border-radius: 6px;
+  }
+
+  .kind-tag {
+    flex-shrink: 0;
+    margin-left: 8px;
+    padding: 0 6px;
+    font-size: 11px;
+    line-height: 18px;
+    border-radius: 4px;
+    white-space: nowrap;
+
+    &.exact {
+      color: #389e0d;
+      background: #f6ffed;
+      border: 1px solid #b7eb8f;
+    }
+
+    &.similar {
+      color: #d46b08;
+      background: #fff7e6;
+      border: 1px solid #ffd591;
+    }
+  }
 
   .no-data {
     gap: 20px;

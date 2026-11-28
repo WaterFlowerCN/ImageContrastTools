@@ -1,7 +1,7 @@
 import { ipcMain, dialog, shell } from "electron";
 import fs from "fs";
-import crypto from 'crypto'
 import sharp from 'sharp'
+import { computeImageHashes } from "./imageHash";
 
 // Windows 下超过 260 字符的路径，sharp/libvips 这类 C 库无法直接打开，
 // 需要加 \\?\ 前缀。Node 的 fs 自带长路径支持，这里统一给 sharp 用。
@@ -68,27 +68,13 @@ ipcMain.handle("moveDustbin", ({}, fileList: string[]) => {
   return Promise.all(fileList.map((path) => shell.trashItem(path)));
 });
 
-ipcMain.handle("scaleHash", ({},filePath: string) => {
-  return new Promise((resolve) => {
-    fs.promises.readFile(toExtendedPath(filePath)).then((buffer) => {
-      sharp(buffer)
-        .resize(32, 32)
-        .grayscale()
-        .raw()
-        .toBuffer()
-        .then((imageBuffer:any) => {
-          const hash = crypto.createHash("md5");
-          hash.update(imageBuffer);
-          const hex = hash.digest("hex");
-          resolve(hex);
-        })
-        .catch((err:any) => {
-          console.log(err.message);
-          resolve("badImg_" + filePath);
-        });
-    }).catch((err:any) => {
-      console.log(err.message);
-      resolve("badImg_" + filePath);
-    });
-  });
+ipcMain.handle("scaleHash", async ({}, filePath: string) => {
+  try {
+    const buffer = await fs.promises.readFile(toExtendedPath(filePath));
+    return await computeImageHashes(buffer);
+  } catch (err: any) {
+    console.log(err.message);
+    // 读取/解码失败：md5 带上路径保证唯一，避免多张坏图被当成重复
+    return { md5: "badImg_" + filePath, dhash: null };
+  }
 });

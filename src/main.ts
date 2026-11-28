@@ -12,6 +12,8 @@ import {
   Menu,
   Modal,
   Pagination,
+  Radio,
+  Slider,
 } from "ant-design-vue";
 import "ant-design-vue/dist/reset.css";
 const app = createApp(App);
@@ -25,7 +27,9 @@ app
   .use(Dropdown)
   .use(Menu)
   .use(Modal)
-  .use(Pagination);
+  .use(Pagination)
+  .use(Radio)
+  .use(Slider);
 app.mount("#app").$nextTick(() => {
   // Use contextBridge
   console.log(window.ipcRenderer)
